@@ -1,278 +1,220 @@
 #!/usr/bin/env python3
 """The First Drop Picked the White Uniform.
 
-One frame, no text: a sagging clothesline of just-hung laundry under a
-still-sunny sky, one slate cloud arriving at the corner, and the very
-first fat raindrop landing squarely on the crisp white school shirt --
-while its owner, last peg still pinched in a raised hand and empty wash
-basin in the other, stares up at the cloud that waited for this moment.
+One frame, no text: fresh laundry on a sagging line, sun still out on
+the left, a slate cloud arriving on the right, and the very first
+raindrop landing on the white school shirt while its owner glares up.
 
-Drawn with PIL at 3x and downsampled with LANCZOS so the thick outlines
-stay crisp at thumbnail size. Writes one PNG (<=1024x1024, <=1 MiB) to
-/output/entry.png, or to $ENTRY_OUTPUT when that is set.
+Standard library only (the grader sandbox has no PIL): a tiny RGB
+framebuffer with rect/ellipse/polygon/line helpers, encoded as PNG
+with zlib + struct.
 """
 
 import os
-
-from PIL import Image, ImageDraw
+import struct
+import zlib
+from pathlib import Path
 
 W, H = 900, 600
-SS = 3  # supersampling factor
 
-INK = (30, 42, 56)          # thick outline colour
-SKY = (141, 208, 240)
-SUN = (255, 201, 60)
-SUN_CORE = (255, 224, 130)
-CLOUD = (70, 88, 107)       # slate
-CLOUD_DARK = (52, 68, 86)
-GRASS = (110, 190, 90)
-GRASS_DARK = (88, 165, 72)
-PATIO = (222, 205, 168)
-TOWEL = (255, 205, 55)
-TOWEL_STRIPE = (240, 140, 40)
-TROUSERS = (38, 58, 110)    # navy
-TROUSERS_DARK = (28, 44, 86)
-SHIRT = (255, 255, 255)
-SHIRT_SHADE = (214, 228, 240)
-WET = (70, 120, 190)        # wet bloom on the white shirt
-WET_DARK = (45, 90, 160)
-DROP = (60, 140, 230)
-DROP_LIGHT = (170, 220, 255)
-SKIN = (243, 183, 140)
+SKY = (135, 196, 235)
+SUN = (255, 205, 60)
+CLOUD = (86, 102, 124)
+CLOUD_DARK = (64, 78, 98)
+GROUND = (112, 176, 92)
+LINE = (60, 60, 66)
+TOWEL = (250, 200, 40)
+TROUSERS = (38, 52, 110)
+SHIRT = (252, 252, 250)
+SHIRT_SHADE = (214, 222, 232)
+PEG_RED = (220, 40, 40)
+PEG_WOOD = (196, 148, 92)
+DROP = (30, 90, 200)
+WET = (120, 165, 220)
+SKIN = (240, 190, 150)
 HAIR = (40, 32, 28)
-OWNER_TOP = (20, 160, 150)  # teal
-BASIN = (40, 110, 220)
-BASIN_IN = (150, 200, 245)
-PEG_WOOD = (222, 184, 120)
-PEG_RED = (225, 45, 55)
-SANDAL = (245, 120, 30)
+DRESS = (20, 140, 140)
+BASIN = (40, 90, 210)
+SANDAL = (245, 130, 30)
+INK = (30, 30, 34)
+WHITE = (255, 255, 255)
 
 
-def s(v):
-    return v * SS
+class Canvas:
+    def __init__(self, w, h, bg):
+        self.w, self.h = w, h
+        self.px = bytearray(bg * (w * h))
+
+    def set(self, x, y, color):
+        if 0 <= x < self.w and 0 <= y < self.h:
+            i = (y * self.w + x) * 3
+            self.px[i:i + 3] = bytes(color)
+
+    def rect(self, x0, y0, x1, y1, color):
+        for y in range(max(0, y0), min(self.h, y1)):
+            row = y * self.w
+            for x in range(max(0, x0), min(self.w, x1)):
+                i = (row + x) * 3
+                self.px[i:i + 3] = bytes(color)
+
+    def ellipse(self, cx, cy, rx, ry, color):
+        for y in range(cy - ry, cy + ry + 1):
+            for x in range(cx - rx, cx + rx + 1):
+                if ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2 <= 1.0:
+                    self.set(x, y, color)
+
+    def polygon(self, pts, color):
+        ys = [p[1] for p in pts]
+        for y in range(min(ys), max(ys) + 1):
+            nodes = []
+            for (x1, y1), (x2, y2) in zip(pts, pts[1:] + pts[:1]):
+                if y1 == y2:
+                    continue
+                if min(y1, y2) <= y < max(y1, y2):
+                    nodes.append(x1 + (y - y1) * (x2 - x1) / (y2 - y1))
+            nodes.sort()
+            for a, b in zip(nodes[::2], nodes[1::2]):
+                for x in range(int(a), int(b) + 1):
+                    self.set(x, y, color)
+
+    def line(self, x0, y0, x1, y1, color, thick=3):
+        steps = max(abs(x1 - x0), abs(y1 - y0), 1)
+        r = thick // 2
+        for s in range(steps + 1):
+            x = x0 + (x1 - x0) * s // steps
+            y = y0 + (y1 - y0) * s // steps
+            self.rect(x - r, y - r, x + r + 1, y + r + 1, color)
+
+    def outline_rect(self, x0, y0, x1, y1, color, thick=4):
+        self.line(x0, y0, x1, y0, color, thick)
+        self.line(x1, y0, x1, y1, color, thick)
+        self.line(x1, y1, x0, y1, color, thick)
+        self.line(x0, y1, x0, y0, color, thick)
+
+    def png_bytes(self):
+        raw = bytearray()
+        stride = self.w * 3
+        for y in range(self.h):
+            raw.append(0)
+            raw += self.px[y * stride:(y + 1) * stride]
+
+        def chunk(tag, data):
+            body = tag + data
+            return (struct.pack(">I", len(data)) + body
+                    + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF))
+
+        ihdr = struct.pack(">IIBBBBB", self.w, self.h, 8, 2, 0, 0, 0)
+        return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+                + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+                + chunk(b"IEND", b""))
 
 
-def box(x0, y0, x1, y1):
-    return [s(x0), s(y0), s(x1), s(y1)]
+def sag_y(x):
+    """Clothesline height at x: a gentle sag between the two poles."""
+    t = (x - 60) / 780.0
+    return int(120 + 46 * 4 * t * (1 - t))
 
 
-def pts(coords):
-    return [(s(x), s(y)) for x, y in coords]
+def draw_scene(c):
+    # Sky, sun (left, still shining), ground.
+    c.rect(0, 470, W, H, GROUND)
+    c.ellipse(110, 95, 52, 52, SUN)
+    for dx, dy in [(0, -78), (0, 78), (-78, 0), (78, 0),
+                   (-56, -56), (56, -56), (-56, 56), (56, 56)]:
+        c.line(110 + dx * 3 // 4, 95 + dy * 3 // 4, 110 + dx, 95 + dy, SUN, 7)
 
+    # Slate cloud arriving upper right.
+    for cx, cy, rx, ry in [(700, 78, 120, 44), (640, 96, 84, 36),
+                           (770, 96, 92, 38), (705, 112, 130, 34)]:
+        c.ellipse(cx, cy, rx, ry, CLOUD)
+    c.ellipse(705, 122, 120, 26, CLOUD_DARK)
 
-def poly(d, coords, fill, width=7):
-    d.polygon(pts(coords), fill=fill)
-    d.line(pts(coords + [coords[0]]), fill=INK, width=s(width), joint="curve")
+    # Poles and sagging line.
+    c.rect(52, 100, 66, 500, LINE)
+    c.rect(834, 100, 848, 500, LINE)
+    for x in range(60, 840):
+        c.rect(x, sag_y(x), x + 2, sag_y(x) + 4, LINE)
 
+    # Yellow towel (left).
+    y = sag_y(150)
+    c.rect(110, y + 4, 215, y + 150, TOWEL)
+    c.rect(110, y + 118, 215, y + 134, (235, 120, 40))
+    c.outline_rect(110, y + 4, 215, y + 150, INK, 4)
+    c.rect(122, y - 12, 134, y + 16, PEG_WOOD)
+    c.rect(192, y - 12, 204, y + 16, PEG_WOOD)
 
-def ellipse(d, x0, y0, x1, y1, fill, width=7):
-    d.ellipse(box(x0, y0, x1, y1), fill=fill, outline=INK, width=s(width))
+    # Navy trousers (middle-left).
+    y = sag_y(320)
+    c.polygon([(262, y + 4), (378, y + 4), (368, y + 190), (330, y + 190),
+               (320, y + 84), (310, y + 190), (272, y + 190)], TROUSERS)
+    c.line(262, y + 4, 378, y + 4, INK, 4)
+    c.rect(274, y - 12, 286, y + 16, PEG_WOOD)
+    c.rect(354, y - 12, 366, y + 16, PEG_WOOD)
 
+    # White school shirt (central, largest).
+    y = sag_y(520)
+    c.polygon([(440, y + 26), (486, y + 4), (556, y + 4), (602, y + 26),
+               (640, y + 96), (592, y + 116), (592, y + 216),
+               (450, y + 216), (450, y + 116), (402, y + 96)], SHIRT)
+    c.polygon([(486, y + 4), (521, y + 44), (556, y + 4),
+               (540, y + 4), (521, y + 26), (502, y + 4)], SHIRT_SHADE)
+    c.line(521, y + 44, 521, y + 216, SHIRT_SHADE, 4)
+    for by in (80, 120, 160):
+        c.ellipse(521, y + by, 5, 5, INK)
+    c.line(450, y + 216, 592, y + 216, INK, 4)
+    c.rect(496, y - 14, 510, y + 18, PEG_RED)      # the one red peg
+    c.rect(548, y - 12, 560, y + 16, PEG_WOOD)
 
-def line(d, coords, fill=INK, width=7):
-    d.line(pts(coords), fill=fill, width=s(width), joint="curve")
+    # First drops: two falling, one landing on the shirt with a wet bloom.
+    for dx, dy, r in [(660, 190, 13), (716, 238, 11)]:
+        c.polygon([(dx, dy - r * 2), (dx - r, dy + r), (dx + r, dy + r)], DROP)
+        c.ellipse(dx, dy + r // 2, r, r, DROP)
+    c.ellipse(548, y + 108, 34, 26, WET)           # wet bloom on the shirt
+    c.polygon([(548, y + 52), (532, y + 96), (564, y + 96)], DROP)
+    c.ellipse(548, y + 92, 16, 16, DROP)
 
+    # Owner, lower right: glare up at the cloud, last peg still pinched.
+    c.polygon([(668, 600), (688, 452), (792, 452), (818, 600)], DRESS)
+    c.line(700, 470, 636, 330, DRESS, 26)          # raised arm (sleeve)
+    c.line(646, 352, 630, 312, SKIN, 18)           # forearm
+    c.ellipse(628, 306, 15, 15, SKIN)              # pinching hand
+    c.rect(620, 262, 632, 300, PEG_WOOD)           # last wooden peg
+    c.line(786, 470, 838, 540, DRESS, 24)          # other arm down
+    c.ellipse(842, 546, 14, 14, SKIN)
+    c.polygon([(736, 536), (852, 536), (836, 592), (752, 592)], BASIN)
+    c.ellipse(794, 536, 58, 13, (90, 140, 235))
+    # Head: big, readable at thumbnail.
+    c.ellipse(742, 392, 66, 72, SKIN)
+    c.ellipse(742, 338, 68, 40, HAIR)
+    c.ellipse(742, 316, 30, 24, HAIR)              # bun
+    c.rect(676, 330, 690, 430, HAIR)
+    c.rect(794, 330, 808, 430, HAIR)
+    # Angled brows, eyes cut up-right toward the cloud.
+    c.line(700, 384, 730, 396, INK, 7)
+    c.line(784, 384, 754, 396, INK, 7)
+    c.ellipse(716, 408, 13, 10, WHITE)
+    c.ellipse(768, 408, 13, 10, WHITE)
+    c.ellipse(722, 403, 6, 6, INK)
+    c.ellipse(774, 403, 6, 6, INK)
+    c.line(742, 414, 736, 432, INK, 4)             # nose
+    c.line(716, 452, 762, 444, INK, 6)             # tight crooked mouth
+    c.ellipse(692, 434, 12, 8, (245, 160, 140))    # cheek
 
-def peg(d, cx, cy, colour=PEG_WOOD, h=34, w=13):
-    """A clothespin clipped over the line at (cx, cy)."""
-    d.rounded_rectangle(box(cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2),
-                        radius=s(4), fill=colour, outline=INK, width=s(4))
-    line(d, [(cx, cy + 2), (cx, cy + h / 2 - 3)], fill=INK, width=3)
-
-
-def teardrop(d, cx, cy, r, fill=DROP):
-    """Fat raindrop: round belly below, point above. (cx, cy) is belly centre."""
-    d.polygon(pts([(cx - r * 0.82, cy - r * 0.35), (cx, cy - r * 2.1),
-                   (cx + r * 0.82, cy - r * 0.35)]), fill=fill)
-    d.ellipse(box(cx - r, cy - r, cx + r, cy + r), fill=fill)
-    # outline: two curves meeting at the tip, around the belly
-    import math
-    outline = []
-    for i in range(41):
-        t = i / 40.0
-        ang = math.pi * (0.72 + 1.56 * t)  # sweep around the belly
-        outline.append((cx + r * math.cos(ang), cy + r * math.sin(ang)))
-    left = [(cx - r * 0.82, cy - r * 0.35), (cx - r * 0.45, cy - r * 1.25),
-            (cx, cy - r * 2.1)]
-    right = [(cx, cy - r * 2.1), (cx + r * 0.45, cy - r * 1.25),
-             (cx + r * 0.82, cy - r * 0.35)]
-    line(d, left + outline + right, fill=INK, width=5)
-    # glossy highlight
-    d.ellipse(box(cx - r * 0.55, cy - r * 0.45, cx - r * 0.15, cy + r * 0.25),
-              fill=DROP_LIGHT)
-
-
-def draw():
-    img = Image.new("RGB", (s(W), s(H)), SKY)
-    d = ImageDraw.Draw(img)
-
-    # sun, top-left, still shining
-    for ang in range(0, 360, 30):
-        import math
-        a = math.radians(ang)
-        x0, y0 = 105 + 62 * math.cos(a), 95 + 62 * math.sin(a)
-        x1, y1 = 105 + 86 * math.cos(a), 95 + 86 * math.sin(a)
-        line(d, [(x0, y0), (x1, y1)], fill=SUN, width=11)
-    ellipse(d, 45, 35, 165, 155, SUN, width=6)
-    d.ellipse(box(68, 58, 142, 132), fill=SUN_CORE)
-
-    # --- ground -------------------------------------------------------------
-    d.rectangle(box(0, 492, W, H), fill=GRASS)
-    line(d, [(0, 492), (W, 492)], width=6)
-    poly(d, [(0, 600), (0, 528), (560, 512), (700, 600)], PATIO, width=5)
-    for gx, gy in [(60, 560), (150, 580), (640, 545), (760, 575), (860, 540)]:
-        line(d, [(gx, gy), (gx - 7, gy - 20)], fill=GRASS_DARK, width=5)
-        line(d, [(gx + 10, gy), (gx + 16, gy - 22)], fill=GRASS_DARK, width=5)
-
-    # --- the one slate cloud, upper right, just arriving --------------------
-    for (x0, y0, x1, y1) in [(545, 55, 700, 150), (635, 25, 800, 145),
-                             (735, 50, 895, 150)]:
-        d.ellipse(box(x0, y0, x1, y1), fill=CLOUD)
-    d.rectangle(box(575, 95, 880, 148), fill=CLOUD)
-    # flat dark belly
-    d.rounded_rectangle(box(560, 118, 890, 158), radius=s(20), fill=CLOUD_DARK)
-    # outline the silhouette
-    d.arc(box(545, 55, 700, 150), start=90, end=300, fill=INK, width=s(6))
-    d.arc(box(635, 25, 800, 145), start=180, end=355, fill=INK, width=s(6))
-    d.arc(box(735, 50, 895, 150), start=270, end=95, fill=INK, width=s(6))
-    line(d, [(580, 156), (870, 156)], width=6)
-
-    # --- clothesline, sagging under fresh laundry ---------------------------
-    line_pts = [(8, 158), (160, 188), (320, 202), (480, 198), (640, 172),
-                (790, 150)]
-    line(d, line_pts, width=6)
-    # left pole
-    line(d, [(14, 150), (14, 520)], width=10)
-    ellipse(d, 2, 138, 26, 162, PEG_WOOD, width=4)
-
-    # --- yellow towel --------------------------------------------------------
-    poly(d, [(78, 182), (232, 196), (228, 368), (82, 356)], TOWEL)
-    line(d, [(80, 318), (230, 330)], fill=TOWEL_STRIPE, width=14)
-    line(d, [(81, 338), (229, 350)], fill=TOWEL_STRIPE, width=8)
-    peg(d, 105, 180)
-    peg(d, 205, 192)
-
-    # --- navy trousers --------------------------------------------------------
-    poly(d, [(258, 198), (378, 204), (386, 420), (332, 422), (318, 300),
-             (304, 422), (252, 420)], TROUSERS)
-    d.rectangle(box(258, 198, 378, 232), fill=TROUSERS_DARK)
-    line(d, [(258, 232), (378, 232)], width=5)
-    line(d, [(318, 300), (318, 250)], fill=TROUSERS_DARK, width=5)
-    peg(d, 282, 196)
-    peg(d, 355, 200)
-
-    # --- the big crisp white school shirt, centre stage ----------------------
-    # sleeves first, angled out
-    poly(d, [(428, 212), (372, 262), (404, 322), (446, 292)], SHIRT)
-    poly(d, [(596, 206), (656, 250), (628, 314), (584, 288)], SHIRT)
-    # body
-    poly(d, [(424, 200), (600, 194), (612, 448), (414, 452)], SHIRT)
-    # soft shade down one side so the white reads against the sky
-    d.polygon(pts([(560, 196), (600, 194), (612, 448), (572, 449)]),
-              fill=SHIRT_SHADE)
-    line(d, [(424, 200), (600, 194), (612, 448), (414, 452), (424, 200)],
-         width=7)
-    # collar: two triangles and a V
-    poly(d, [(468, 198), (512, 198), (490, 248)], SHIRT_SHADE, width=5)
-    poly(d, [(512, 198), (556, 196), (534, 248)], SHIRT_SHADE, width=5)
-    line(d, [(490, 248), (512, 272), (534, 248)], width=5)
-    # button placket + buttons
-    line(d, [(512, 272), (514, 446)], fill=SHIRT_SHADE, width=6)
-    for by in (300, 345, 390, 428):
-        ellipse(d, 506, by - 6, 518, by + 6, (180, 200, 220), width=3)
-    # chest pocket
-    d.rounded_rectangle(box(438, 300, 486, 352), radius=s(6), fill=SHIRT,
-                        outline=INK, width=s(4))
-    line(d, [(438, 316), (486, 316)], width=4)
-    # the one red clothespin, holding the shirt's shoulder
-    peg(d, 452, 196, colour=PEG_RED, h=44, w=17)
-    peg(d, 580, 192)
-
-    # --- THE first drop: landed on the white shirt ---------------------------
-    # dark wet bloom spreading where it touched
-    for (x0, y0, x1, y1) in [(468, 318, 560, 398), (492, 300, 576, 380),
-                             (452, 340, 528, 410)]:
-        d.ellipse(box(x0, y0, x1, y1), fill=WET)
-    d.ellipse(box(488, 322, 548, 382), fill=WET_DARK)
-    # the fat drop itself, belly just kissing the bloom
-    teardrop(d, 516, 306, 30)
-
-    # two smaller drops still in the air, falling from the cloud
-    teardrop(d, 712, 222, 17)
-    teardrop(d, 838, 212, 14)
-
-    # --- orange rubber sandals under the line --------------------------------
-    for sx, sy in [(296, 542), (396, 552)]:
-        # flat elongated sole, toe to the right
-        ellipse(d, sx, sy, sx + 92, sy + 24, SANDAL, width=6)
-        d.ellipse(box(sx + 8, sy + 5, sx + 84, sy + 19), fill=(255, 165, 80))
-        # Y-strap: two straps meeting at the toe post
-        line(d, [(sx + 22, sy + 6), (sx + 58, sy + 12)], width=6)
-        line(d, [(sx + 24, sy + 19), (sx + 58, sy + 12)], width=6)
-        ellipse(d, sx + 54, sy + 8, sx + 64, sy + 17, SANDAL, width=3)
-
-    # --- owner, lower-right foreground, face large ---------------------------
-    # body (teal top), cropped by the frame edge
-    poly(d, [(648, 600), (660, 492), (724, 452), (826, 452), (892, 500),
-             (900, 600)], OWNER_TOP)
-    # raised arm reaching for the line, last peg pinched in hand
-    line(d, [(700, 486), (652, 330), (638, 238)], fill=OWNER_TOP, width=34)
-    line(d, [(700, 486), (652, 330), (638, 238)], fill=INK, width=34)
-    line(d, [(700, 486), (652, 330), (638, 238)], fill=OWNER_TOP, width=22)
-    # bare forearm below the hand
-    line(d, [(645, 318), (638, 242)], fill=INK, width=28)
-    line(d, [(645, 318), (638, 242)], fill=SKIN, width=17)
-    # hand + the last wooden peg between finger and thumb
-    ellipse(d, 612, 196, 664, 248, SKIN, width=6)
-    peg(d, 638, 190, h=46, w=16)
-    line(d, [(622, 214), (640, 200)], width=6)   # pinching fingers
-    line(d, [(652, 216), (642, 202)], width=6)
-
-    # other arm down to the empty blue wash basin
-    line(d, [(676, 520), (612, 548)], fill=INK, width=32)
-    line(d, [(676, 520), (612, 548)], fill=OWNER_TOP, width=20)
-    # basin: empty, rim toward viewer
-    poly(d, [(478, 532), (648, 532), (622, 596), (504, 596)], BASIN)
-    ellipse(d, 470, 512, 656, 556, BASIN_IN, width=7)
-    d.ellipse(box(498, 522, 628, 548), fill=(220, 240, 255))
-    # hand gripping the basin rim
-    ellipse(d, 596, 524, 644, 566, SKIN, width=6)
-    line(d, [(608, 532), (606, 552)], width=5)
-    line(d, [(624, 532), (624, 554)], width=5)
-
-    # head
-    ellipse(d, 668, 272, 862, 470, SKIN, width=8)
-    # ears
-    ellipse(d, 652, 362, 686, 404, SKIN, width=6)
-    ellipse(d, 846, 362, 878, 404, SKIN, width=6)
-    # hair cap
-    d.pieslice(box(664, 258, 866, 420), start=180, end=360, fill=HAIR)
-    d.arc(box(664, 258, 866, 420), start=180, end=360, fill=INK, width=s(7))
-    line(d, [(668, 340), (730, 312), (800, 318), (862, 340)], fill=HAIR,
-         width=16)
-
-    # angled brows, slanted up toward the cloud in disbelief
-    line(d, [(700, 356), (748, 338)], width=11)
-    line(d, [(786, 336), (834, 352)], width=11)
-    # eyes wide, pupils rolled up at the cloud
-    ellipse(d, 702, 362, 750, 404, (255, 255, 255), width=5)
-    ellipse(d, 786, 360, 834, 402, (255, 255, 255), width=5)
-    d.ellipse(box(722, 362, 746, 386), fill=INK)
-    d.ellipse(box(806, 360, 830, 384), fill=INK)
-    # nose
-    line(d, [(768, 386), (758, 416), (776, 420)], width=6)
-    # tight crooked mouth: a flat wavy line, one corner dragged down
-    line(d, [(716, 444), (742, 436), (766, 446), (790, 436), (816, 448)],
-         width=8)
-    return img.resize((W, H), Image.LANCZOS)
+    # Orange sandals below the line: the concrete yard detail.
+    for sx in (300, 372):
+        c.ellipse(sx + 30, 552, 36, 9, SANDAL)
+        c.line(sx + 6, 550, sx + 30, 534, INK, 5)
+        c.line(sx + 54, 550, sx + 30, 534, INK, 5)
 
 
 def main():
-    out = os.environ.get("ENTRY_OUTPUT", "/output/entry.png")
-    parent = os.path.dirname(out)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    draw().save(out, "PNG", optimize=True)
+    canvas = Canvas(W, H, SKY)
+    draw_scene(canvas)
+    out = Path(os.environ.get("ENTRY_OUTPUT", "/output/entry.png"))
+    out.parent.mkdir(parents=True, exist_ok=True)
+    data = canvas.png_bytes()
+    out.write_bytes(data)
+    print(f"wrote {out} {W}x{H} {len(data)} bytes")
 
 
 if __name__ == "__main__":
